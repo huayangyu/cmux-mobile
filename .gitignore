@@ -1,0 +1,19 @@
+# macOS / Xcode
+.DS_Store
+*.xcuserdata
+*.xcworkspace/xcuserdata/
+DerivedData/
+build/
+ios/CmuxMobile.xcodeproj/xcuserdata/
+ios/local.xcconfig
+
+# Node / TypeScript
+bridge/node_modules/
+bridge/dist/
+bridge/*.log
+
+# Local secrets & personal relay config
+.env
+.env.local
+bridge/.env
+bridge/.env.local
