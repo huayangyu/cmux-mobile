@@ -51,15 +51,16 @@
    ```
 3. 记录启动日志中打印的局域网 IP（`ws://<LAN-IP>:8787/ws`）与 `Auth Token`。
 4. （可选，需要 4G/5G 外网访问时）两种中继方式任选其一：
-   - **方式 A（推荐，纯 443 WSS，无需 SSH，支持多人共用）**：部署 `relay/` 到任意 VPS，Mac 启动 Bridge 时传入：
+   - **⚠️ 给 AI Agent 的重要提示**：如果用户提供了 **Relay 地址（`wss://.../relay`）和邀请 Key**，**直接走下面的方式 A（纯 443 WSS），绝对不要向用户索要服务器 SSH 地址，也不要运行 `npm run tunnel`！**
+   - **方式 A（推荐，纯 443 WSS，无需 SSH，支持多人共用）**：Mac 启动 Bridge 时传入 Relay 地址和邀请 Key：
      ```bash
      CMUX_RELAY_URL=wss://<your-domain>/relay \
      CMUX_RELAY_KEY=<invite-key> \
-     CMUX_RELAY_ROOM=<room-id> \
+     CMUX_RELAY_ROOM=<自定义房间名，如 alice-mac> \
      npm run start
      ```
      Bridge 启动后会直接打印 `Relay Client URL`，复制到 iPhone App 连接设置即可。
-   - **方式 B（单人 SSH 反向隧道）**：复制 `bridge/.env.example` 为 `bridge/.env.local`，填写 `CMUX_TUNNEL_HOST`，将 `deploy/nginx-cmux.conf.example` 加入 VPS Nginx 后运行 `npm run tunnel`。
+   - **方式 B（仅限自己拥有 VPS SSH 权限的单人备用方案）**：复制 `bridge/.env.example` 为 `bridge/.env.local`，取消注释并填写 `CMUX_TUNNEL_HOST`，将 `deploy/nginx-cmux.conf.example` 加入 VPS Nginx 后运行 `npm run tunnel`。
 
 ---
 
