@@ -13,6 +13,7 @@ bridge/dist/
 bridge/*.log
 relay/node_modules/
 relay/dist/
+relay/data/
 relay/*.log
 
 # Local secrets & personal relay config

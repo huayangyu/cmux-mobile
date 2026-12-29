@@ -1,41 +1,56 @@
 import crypto from "node:crypto";
 import http from "node:http";
+import path from "node:path";
 import { WebSocketServer, WebSocket, type RawData } from "ws";
+import { ADMIN_DASHBOARD_HTML } from "./admin.js";
+import { KeyStore, type AccessKeyRecord, type AccessKeyView } from "./key-store.js";
 
 const PORT = Number(process.env.RELAY_PORT || 18788);
 const HOST = process.env.RELAY_HOST || "127.0.0.1";
-const RELAY_VERSION = "0.1.0";
+const RELAY_VERSION = "0.2.0";
 const MAX_ROOMS = Number(process.env.RELAY_MAX_ROOMS || 100);
 const MAX_CLIENTS_PER_ROOM = Number(process.env.RELAY_MAX_CLIENTS_PER_ROOM || 5);
 const MAX_PAYLOAD_BYTES = Number(process.env.RELAY_MAX_PAYLOAD_BYTES || 512 * 1024);
 const IDLE_TIMEOUT_MS = Number(process.env.RELAY_IDLE_TIMEOUT_MS || 30 * 60 * 1000);
 const ALLOW_OPEN = process.env.RELAY_ALLOW_OPEN === "1";
+const ADMIN_TOKEN = (process.env.RELAY_ADMIN_TOKEN || "").trim();
+const DATA_FILE =
+  process.env.RELAY_DATA_FILE || path.join(process.cwd(), "data", "keys.json");
 
-const ACCESS_KEYS = new Set(
-  (process.env.RELAY_ACCESS_KEYS || "")
-    .split(",")
-    .map((k) => k.trim())
-    .filter(Boolean)
-);
+const seedKeys = (process.env.RELAY_ACCESS_KEYS || "")
+  .split(",")
+  .map((k) => k.trim())
+  .filter(Boolean);
 
-if (!ALLOW_OPEN && ACCESS_KEYS.size === 0) {
+const keyStore = new KeyStore({ filePath: DATA_FILE, seedKeys });
+
+if (!ALLOW_OPEN && keyStore.size() === 0 && !ADMIN_TOKEN) {
   console.error(
-    "[relay] Refusing to start without RELAY_ACCESS_KEYS (set RELAY_ACCESS_KEYS=k1,k2 or RELAY_ALLOW_OPEN=1 for local dev)."
+    "[relay] Refusing to start without keys or RELAY_ADMIN_TOKEN (set RELAY_ACCESS_KEYS, RELAY_ADMIN_TOKEN, or RELAY_ALLOW_OPEN=1)."
   );
   process.exit(1);
 }
 
 type Role = "host" | "client";
 
+interface PeerMeta {
+  ws: WebSocket;
+  role: Role;
+  roomId: string;
+  keyId: string | null;
+}
+
 interface Room {
   id: string;
   tokenHash: string;
+  ownerKeyId: string | null;
   host: WebSocket | null;
   clients: Set<WebSocket>;
   lastActivityAt: number;
 }
 
 const rooms = new Map<string, Room>();
+const peers = new Map<WebSocket, PeerMeta>();
 const ROOM_ID_RE = /^[a-zA-Z0-9_-]{3,64}$/;
 
 function sha256(value: string): string {
@@ -49,19 +64,49 @@ function timingSafeEqualStr(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-function isValidAccessKey(key: string): boolean {
-  if (ALLOW_OPEN) return true;
-  for (const allowed of ACCESS_KEYS) {
-    if (timingSafeEqualStr(key, allowed)) return true;
-  }
-  return false;
-}
-
 function getHeaderString(req: http.IncomingMessage, name: string): string {
   const v = req.headers[name.toLowerCase()];
   if (typeof v === "string") return v.trim();
   if (Array.isArray(v) && v.length > 0) return v[0].trim();
   return "";
+}
+
+function rawDataByteLength(data: RawData): number {
+  if (Buffer.isBuffer(data)) return data.byteLength;
+  if (data instanceof ArrayBuffer) return data.byteLength;
+  if (Array.isArray(data)) {
+    let total = 0;
+    for (const buf of data) total += buf.byteLength;
+    return total;
+  }
+  return 0;
+}
+
+function countActiveByKey(keyId: string): { activeRooms: number; activeConnections: number } {
+  let activeConnections = 0;
+  const keyRooms = new Set<string>();
+  for (const meta of peers.values()) {
+    if (meta.keyId === keyId && meta.ws.readyState === WebSocket.OPEN) {
+      activeConnections += 1;
+      keyRooms.add(meta.roomId);
+    }
+  }
+  return { activeRooms: keyRooms.size, activeConnections };
+}
+
+function disconnectKeyPeers(keyId: string, reason: string): number {
+  let closed = 0;
+  for (const meta of Array.from(peers.values())) {
+    if (meta.keyId === keyId) {
+      try {
+        meta.ws.close(4003, reason);
+      } catch {
+        // ignore
+      }
+      closed += 1;
+    }
+  }
+  return closed;
 }
 
 function cleanupRoomIfEmpty(room: Room): void {
@@ -75,31 +120,173 @@ function rejectUpgrade(socket: import("node:stream").Duplex, status: number, rea
   socket.destroy();
 }
 
-const server = http.createServer((req, res) => {
+function isAdminAuthorized(req: http.IncomingMessage): boolean {
+  if (!ADMIN_TOKEN) return false;
+  const auth = getHeaderString(req, "authorization");
+  if (!auth.startsWith("Bearer ")) return false;
+  const provided = auth.slice(7).trim();
+  return timingSafeEqualStr(provided, ADMIN_TOKEN);
+}
+
+function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    let body = "";
+    req.on("data", (chunk: Buffer) => {
+      body += chunk.toString("utf8");
+      if (body.length > 64 * 1024) {
+        reject(new Error("Body too large"));
+      }
+    });
+    req.on("end", () => {
+      if (!body.trim()) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(body) as Record<string, unknown>);
+      } catch {
+        reject(new Error("Invalid JSON"));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function sendJsonRes(res: http.ServerResponse, status: number, payload: unknown): void {
+  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
+  res.end(JSON.stringify(payload));
+}
+
+function toKeyView(rec: AccessKeyRecord): AccessKeyView {
+  const active = countActiveByKey(rec.id);
+  return {
+    ...rec,
+    activeRooms: active.activeRooms,
+    activeConnections: active.activeConnections,
+    totalBytes: rec.bytesIn + rec.bytesOut,
+  };
+}
+
+const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
-  if (url.pathname === "/health" || url.pathname === "/relay/health") {
+  const pathname = url.pathname;
+
+  if (pathname === "/health" || pathname === "/relay/health") {
     let hostCount = 0;
     let clientCount = 0;
     for (const room of rooms.values()) {
       if (room.host) hostCount += 1;
       clientCount += room.clients.size;
     }
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(
-      JSON.stringify({
-        ok: true,
-        relayVersion: RELAY_VERSION,
-        rooms: rooms.size,
-        hosts: hostCount,
-        clients: clientCount,
-        authRequired: !ALLOW_OPEN,
-      })
-    );
+    sendJsonRes(res, 200, {
+      ok: true,
+      relayVersion: RELAY_VERSION,
+      rooms: rooms.size,
+      hosts: hostCount,
+      clients: clientCount,
+      authRequired: !ALLOW_OPEN,
+      adminEnabled: Boolean(ADMIN_TOKEN),
+    });
     return;
   }
 
-  res.writeHead(404, { "Content-Type": "application/json" });
-  res.end(JSON.stringify({ ok: false, error: "Not found" }));
+  // Admin Web UI (static shell; all data requires Bearer RELAY_ADMIN_TOKEN)
+  if ((pathname === "/admin" || pathname === "/admin/" || pathname === "/relay/admin" || pathname === "/relay/admin/") && req.method === "GET") {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(ADMIN_DASHBOARD_HTML);
+    return;
+  }
+
+  // Normalize /relay/admin/api/* -> /admin/api/*
+  const apiPath = pathname.startsWith("/relay/admin/api")
+    ? pathname.slice("/relay".length)
+    : pathname;
+
+  if (apiPath.startsWith("/admin/api")) {
+    if (!isAdminAuthorized(req)) {
+      sendJsonRes(res, 401, { ok: false, error: "Unauthorized" });
+      return;
+    }
+
+    try {
+      if (apiPath === "/admin/api/overview" && req.method === "GET") {
+        const keyViews = keyStore.listAll().map(toKeyView);
+        const totalBytes = keyViews.reduce((acc, k) => acc + k.totalBytes, 0);
+        sendJsonRes(res, 200, {
+          ok: true,
+          summary: {
+            activeRooms: rooms.size,
+            activeConnections: peers.size,
+            totalKeys: keyViews.length,
+            enabledKeys: keyViews.filter((k) => k.enabled).length,
+            totalBytes,
+          },
+          keys: keyViews,
+        });
+        return;
+      }
+
+      if (apiPath === "/admin/api/keys" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const rec = keyStore.create({
+          label: typeof body.label === "string" ? body.label : undefined,
+          maxRooms: typeof body.maxRooms === "number" ? body.maxRooms : undefined,
+          maxConnections: typeof body.maxConnections === "number" ? body.maxConnections : undefined,
+          trafficLimitMB: typeof body.trafficLimitMB === "number" ? body.trafficLimitMB : undefined,
+          customKey: typeof body.customKey === "string" ? body.customKey : undefined,
+        });
+        sendJsonRes(res, 201, { ok: true, key: toKeyView(rec) });
+        return;
+      }
+
+      const keyIdMatch = apiPath.match(/^\/admin\/api\/keys\/([a-zA-Z0-9-]+)$/);
+      if (keyIdMatch) {
+        const keyId = keyIdMatch[1];
+        if (req.method === "PATCH") {
+          const body = await readJsonBody(req);
+          const updated = keyStore.update(keyId, {
+            label: typeof body.label === "string" ? body.label : undefined,
+            enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
+            maxRooms: typeof body.maxRooms === "number" ? body.maxRooms : undefined,
+            maxConnections: typeof body.maxConnections === "number" ? body.maxConnections : undefined,
+            trafficLimitMB: typeof body.trafficLimitMB === "number" ? body.trafficLimitMB : undefined,
+            resetTraffic: body.resetTraffic === true,
+          });
+          if (!updated) {
+            sendJsonRes(res, 404, { ok: false, error: "Key not found" });
+            return;
+          }
+          let kicked = 0;
+          if (!updated.enabled) {
+            kicked = disconnectKeyPeers(keyId, "Key disabled by admin");
+          }
+          sendJsonRes(res, 200, { ok: true, key: toKeyView(updated), kicked });
+          return;
+        }
+
+        if (req.method === "DELETE") {
+          const removed = keyStore.remove(keyId);
+          if (!removed) {
+            sendJsonRes(res, 404, { ok: false, error: "Key not found" });
+            return;
+          }
+          const kicked = disconnectKeyPeers(keyId, "Key deleted by admin");
+          sendJsonRes(res, 200, { ok: true, kicked });
+          return;
+        }
+      }
+
+      sendJsonRes(res, 404, { ok: false, error: "Not found" });
+    } catch (err) {
+      sendJsonRes(res, 400, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return;
+  }
+
+  sendJsonRes(res, 404, { ok: false, error: "Not found" });
 });
 
 const wss = new WebSocketServer({
@@ -116,10 +303,23 @@ server.on("upgrade", (req, socket, head) => {
     return;
   }
 
-  const key = url.searchParams.get("key")?.trim() || getHeaderString(req, "x-relay-key");
-  if (!isValidAccessKey(key)) {
-    rejectUpgrade(socket, 401, "Unauthorized");
-    return;
+  const rawKey = url.searchParams.get("key")?.trim() || getHeaderString(req, "x-relay-key");
+  let keyRecord: AccessKeyRecord | null = null;
+
+  if (!ALLOW_OPEN) {
+    keyRecord = keyStore.findByKey(rawKey);
+    if (!keyRecord) {
+      rejectUpgrade(socket, 401, "Unauthorized");
+      return;
+    }
+    if (!keyRecord.enabled) {
+      rejectUpgrade(socket, 403, "Key Disabled");
+      return;
+    }
+    if (keyStore.isOverTrafficLimit(keyRecord)) {
+      rejectUpgrade(socket, 429, "Traffic Limit Exceeded");
+      return;
+    }
   }
 
   const roomId = url.searchParams.get("room")?.trim() || getHeaderString(req, "x-relay-room");
@@ -145,6 +345,20 @@ server.on("upgrade", (req, socket, head) => {
   const role: Role = rawRole;
   const tokenHash = sha256(token);
 
+  // Enforce per-key connection & room limits
+  if (keyRecord) {
+    const active = countActiveByKey(keyRecord.id);
+    if (active.activeConnections >= keyRecord.maxConnections) {
+      rejectUpgrade(socket, 429, "Key Connection Limit Reached");
+      return;
+    }
+    const isJoiningNewRoom = !rooms.has(roomId);
+    if (isJoiningNewRoom && active.activeRooms >= keyRecord.maxRooms) {
+      rejectUpgrade(socket, 429, "Key Room Limit Reached");
+      return;
+    }
+  }
+
   let room = rooms.get(roomId);
   if (!room) {
     if (rooms.size >= MAX_ROOMS) {
@@ -154,6 +368,7 @@ server.on("upgrade", (req, socket, head) => {
     room = {
       id: roomId,
       tokenHash,
+      ownerKeyId: keyRecord?.id ?? null,
       host: null,
       clients: new Set(),
       lastActivityAt: Date.now(),
@@ -171,13 +386,18 @@ server.on("upgrade", (req, socket, head) => {
   }
 
   const targetRoom = room;
+  const keyId = keyRecord?.id ?? null;
   wss.handleUpgrade(req, socket, head, (ws) => {
-    attachToRoom(ws, targetRoom, role);
+    attachToRoom(ws, targetRoom, role, keyId);
   });
 });
 
-function attachToRoom(ws: WebSocket, room: Room, role: Role): void {
+function attachToRoom(ws: WebSocket, room: Room, role: Role, keyId: string | null): void {
   room.lastActivityAt = Date.now();
+  peers.set(ws, { ws, role, roomId: room.id, keyId });
+  if (keyId) {
+    keyStore.touch(keyId);
+  }
 
   if (role === "host") {
     if (room.host && room.host !== ws) {
@@ -194,23 +414,37 @@ function attachToRoom(ws: WebSocket, room: Room, role: Role): void {
     console.log(`[relay] client joined room=${room.id} (clients=${room.clients.size}, host=${Boolean(room.host)})`);
   }
 
-  // Transparent, protocol-agnostic forwarding (supports both Text and Binary frames)
+  // Transparent, protocol-agnostic forwarding with per-key traffic accounting
   ws.on("message", (data: RawData, isBinary: boolean) => {
     room.lastActivityAt = Date.now();
+    const bytes = rawDataByteLength(data);
+    let bytesOut = 0;
+
     if (role === "host") {
       for (const client of room.clients) {
         if (client.readyState === WebSocket.OPEN) {
           client.send(data, { binary: isBinary });
+          bytesOut += bytes;
         }
       }
     } else {
       if (room.host && room.host.readyState === WebSocket.OPEN) {
         room.host.send(data, { binary: isBinary });
+        bytesOut += bytes;
+      }
+    }
+
+    if (keyId) {
+      keyStore.recordTraffic(keyId, bytes, bytesOut);
+      const rec = keyStore.findById(keyId);
+      if (rec && keyStore.isOverTrafficLimit(rec)) {
+        disconnectKeyPeers(keyId, "Traffic limit exceeded");
       }
     }
   });
 
   ws.on("close", () => {
+    peers.delete(ws);
     if (role === "host") {
       if (room.host === ws) {
         room.host = null;
@@ -253,12 +487,13 @@ const heartbeatTimer = setInterval(() => {
 
 server.listen(PORT, HOST, () => {
   console.log(
-    `🚀 cmux-mobile-relay v${RELAY_VERSION} listening on ws://${HOST}:${PORT} (auth=${ALLOW_OPEN ? "OPEN" : `${ACCESS_KEYS.size} keys`}, maxRooms=${MAX_ROOMS})`
+    `🚀 cmux-mobile-relay v${RELAY_VERSION} listening on ws://${HOST}:${PORT} (keys=${keyStore.size()}, admin=${Boolean(ADMIN_TOKEN)}, maxRooms=${MAX_ROOMS})`
   );
 });
 
 const shutdown = () => {
   clearInterval(heartbeatTimer);
+  keyStore.close();
   wss.close();
   server.close(() => process.exit(0));
 };

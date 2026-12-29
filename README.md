@@ -125,7 +125,10 @@
 - 任何 WebSocket 程序（不限于 `cmux`）只要连到同一 `room` + `token`（并携带管理员签发的 `key`），即可完成 `host ↔ clients` 双向穿透转发：
   - 内网端：`wss://<your-domain>/relay?role=host&room=<roomId>&token=<secret>&key=<inviteKey>`
   - 外网端：`wss://<your-domain>/relay?role=client&room=<roomId>&token=<secret>&key=<inviteKey>`
-- 内置安全护栏：邀请码鉴权（`RELAY_ACCESS_KEYS`）、房间 Token SHA-256 校验、单房间客户端数上限、单帧大小上限（默认 512KB）、空闲超时自动回收、零消息内容日志。
+- 内置安全护栏与 **Web 管理控制台（`/relay/admin`）**：
+  - 使用 `RELAY_ADMIN_TOKEN` 登录网页控制台，一键创建 / 禁用（立即踢下线） / 删除邀请 Key；
+  - 按 Key 独立配置 **最大房间数、最大同时连接数、流量上限（MB）**；
+  - 实时监控每个 Key 的 **在线房间数、在线连接数、上行/下行/总流量与消息数**，并持久化到本地 JSON 文件（重启不丢）。
 - 部署模板见 `deploy/nginx-relay.conf.example`、`deploy/cmux-relay.service.example` 与 `relay/.env.example`。
 
 ---
