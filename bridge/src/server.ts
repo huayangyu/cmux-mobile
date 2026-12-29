@@ -20,6 +20,23 @@ interface Subscription {
   lastHash: string;
 }
 
+function loadOrCreateConfigValue(fileName: string, bytes: number): string {
+  const configDir = path.join(os.homedir(), ".config", "cmux-mobile");
+  const targetFile = path.join(configDir, fileName);
+  try {
+    if (fs.existsSync(targetFile)) {
+      const existing = fs.readFileSync(targetFile, "utf8").trim();
+      if (existing) return existing;
+    }
+    fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
+    const generated = crypto.randomBytes(bytes).toString("hex");
+    fs.writeFileSync(targetFile, `${generated}\n`, { mode: 0o600 });
+    return generated;
+  } catch {
+    return crypto.randomBytes(bytes).toString("hex");
+  }
+}
+
 function loadOrCreateToken(): string | null {
   if (process.env.CMUX_BRIDGE_NO_AUTH === "1") {
     return null;
@@ -27,20 +44,7 @@ function loadOrCreateToken(): string | null {
   if (process.env.CMUX_BRIDGE_TOKEN) {
     return process.env.CMUX_BRIDGE_TOKEN.trim();
   }
-  const configDir = path.join(os.homedir(), ".config", "cmux-mobile");
-  const tokenFile = path.join(configDir, "token");
-  try {
-    if (fs.existsSync(tokenFile)) {
-      const existing = fs.readFileSync(tokenFile, "utf8").trim();
-      if (existing) return existing;
-    }
-    fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
-    const generated = crypto.randomBytes(16).toString("hex");
-    fs.writeFileSync(tokenFile, `${generated}\n`, { mode: 0o600 });
-    return generated;
-  } catch {
-    return crypto.randomBytes(16).toString("hex");
-  }
+  return loadOrCreateConfigValue("token", 16);
 }
 
 function normalizeScreenText(raw: string): string {
@@ -96,6 +100,7 @@ async function main() {
   let latestNotifications: CmuxNotification[] = [];
   let latestTreeHash = "";
 
+  const activePeers = new Set<WebSocket>();
   const subscriptions = new Map<WebSocket, Subscription>();
 
   const checkAuth = (req: http.IncomingMessage): boolean => {
@@ -175,7 +180,7 @@ async function main() {
   });
 
   const refreshTree = async (forceBroadcast = false): Promise<void> => {
-    if (wss.clients.size === 0 && !forceBroadcast) return;
+    if (activePeers.size === 0 && !forceBroadcast) return;
     try {
       const [tree, notifications] = await Promise.all([
         cmux.getTree(),
@@ -194,7 +199,7 @@ async function main() {
           notifications,
           updatedAt: Date.now(),
         };
-        for (const client of wss.clients) {
+        for (const client of activePeers) {
           sendJson(client, msg);
         }
       }
@@ -235,24 +240,31 @@ async function main() {
     }
   };
 
-  wss.on("connection", async (ws) => {
-    sendJson(ws, {
-      type: "hello",
-      bridgeVersion: BRIDGE_VERSION,
-      cmuxVersion,
-      hostName: os.hostname(),
-      serverTime: Date.now(),
-    });
+  const attachPeer = async (ws: WebSocket, sendInitialSnapshot: boolean) => {
+    activePeers.add(ws);
 
-    if (latestTree) {
+    const sendHello = () => {
       sendJson(ws, {
-        type: "tree",
-        data: latestTree,
-        notifications: latestNotifications,
-        updatedAt: Date.now(),
+        type: "hello",
+        bridgeVersion: BRIDGE_VERSION,
+        cmuxVersion,
+        hostName: os.hostname(),
+        serverTime: Date.now(),
       });
-    } else {
-      await refreshTree(true);
+    };
+
+    if (sendInitialSnapshot) {
+      sendHello();
+      if (latestTree) {
+        sendJson(ws, {
+          type: "tree",
+          data: latestTree,
+          notifications: latestNotifications,
+          updatedAt: Date.now(),
+        });
+      } else {
+        await refreshTree(true);
+      }
     }
 
     ws.on("message", async (raw) => {
@@ -276,6 +288,7 @@ async function main() {
             break;
 
           case "tree.refresh":
+            sendHello();
             await refreshTree(true);
             replyAck(msg.requestId, true);
             break;
@@ -356,9 +369,64 @@ async function main() {
     });
 
     ws.on("close", () => {
+      activePeers.delete(ws);
       subscriptions.delete(ws);
     });
+  };
+
+  wss.on("connection", (ws) => {
+    void attachPeer(ws, true);
   });
+
+  // Optional outbound Relay client mode (works over pure 443 WSS, no SSH needed)
+  let relaySocket: WebSocket | null = null;
+  let relayReconnectTimer: NodeJS.Timeout | null = null;
+  let stopping = false;
+
+  const relayBaseUrl = process.env.CMUX_RELAY_URL?.trim();
+  if (relayBaseUrl) {
+    const relayKey = process.env.CMUX_RELAY_KEY?.trim() || "";
+    const relayRoom = process.env.CMUX_RELAY_ROOM?.trim() || loadOrCreateConfigValue("room", 6);
+    const relayToken = authToken || loadOrCreateConfigValue("token", 16);
+
+    const buildRelayUrl = (role: "host" | "client") => {
+      const u = new URL(relayBaseUrl);
+      u.searchParams.set("role", role);
+      u.searchParams.set("room", relayRoom);
+      u.searchParams.set("token", relayToken);
+      if (relayKey) u.searchParams.set("key", relayKey);
+      return u.toString();
+    };
+
+    const connectRelay = () => {
+      if (stopping) return;
+      const ws = new WebSocket(buildRelayUrl("host"));
+      relaySocket = ws;
+
+      ws.on("open", () => {
+        console.log(`[bridge] Connected to relay room=${relayRoom}`);
+        void attachPeer(ws, false);
+      });
+
+      ws.on("close", (code, reason) => {
+        if (relaySocket === ws) relaySocket = null;
+        if (!stopping) {
+          console.warn(
+            `[bridge] Relay disconnected (code=${code} ${reason.toString()}), reconnecting in 3s...`
+          );
+          relayReconnectTimer = setTimeout(connectRelay, 3000);
+        }
+      });
+
+      ws.on("error", (err) => {
+        console.warn("[bridge] Relay error:", err.message);
+      });
+    };
+
+    connectRelay();
+    console.log(`   Relay Client URL (paste in iPhone App):`);
+    console.log(`   ${buildRelayUrl("client")}`);
+  }
 
   // Poll tree periodically
   const treeTimer = setInterval(() => {
@@ -432,7 +500,7 @@ async function main() {
   // Subscribe to cmux realtime event stream
   const stopEvents = cmux.subscribeEvents((event) => {
     const msg: ServerMessage = { type: "event", payload: event, receivedAt: Date.now() };
-    for (const client of wss.clients) {
+    for (const client of activePeers) {
       sendJson(client, msg);
     }
     void refreshTree(false);
@@ -456,8 +524,11 @@ async function main() {
   });
 
   const shutdown = () => {
+    stopping = true;
     clearInterval(treeTimer);
     clearInterval(screenTimer);
+    if (relayReconnectTimer) clearTimeout(relayReconnectTimer);
+    relaySocket?.close();
     stopEvents();
     wss.close();
     server.close(() => process.exit(0));

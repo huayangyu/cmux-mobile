@@ -80,6 +80,8 @@ final class BridgeClient: ObservableObject {
 
         startReceiveLoop(task: task)
         startHeartbeatLoop()
+        // Trigger initial hello + tree when connecting through a stateless relay room
+        sendJSON(["type": "tree.refresh", "requestId": UUID().uuidString])
     }
 
     func disconnect() {
@@ -103,11 +105,13 @@ final class BridgeClient: ObservableObject {
             raw = "ws://\(raw)"
         }
         guard var comps = URLComponents(string: raw) else { return nil }
-        if comps.path.isEmpty || comps.path == "/" {
+        let hasRelayQuery = (comps.queryItems ?? []).contains { $0.name == "room" || $0.name == "role" }
+        if !hasRelayQuery && (comps.path.isEmpty || comps.path == "/") {
             comps.path = "/ws"
         }
         let token = authToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !token.isEmpty {
+        let alreadyHasToken = (comps.queryItems ?? []).contains { $0.name == "token" && !($0.value ?? "").isEmpty }
+        if !token.isEmpty && !alreadyHasToken {
             var items = comps.queryItems ?? []
             items.removeAll { $0.name == "token" }
             items.append(URLQueryItem(name: "token", value: token))

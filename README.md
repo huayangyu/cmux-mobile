@@ -50,10 +50,16 @@
    npm run start   # 或 npm run dev
    ```
 3. 记录启动日志中打印的局域网 IP（`ws://<LAN-IP>:8787/ws`）与 `Auth Token`。
-4. （可选，需要 4G/5G 外网访问时）配置中继：
-   - 复制 `bridge/.env.example` 为 `bridge/.env.local` 并填写自己的 VPS SSH 别名（`CMUX_TUNNEL_HOST`）；
-   - 将 `deploy/nginx-cmux.conf.example` 加入 VPS 的 HTTPS（443）Nginx 配置并 `nginx -t && nginx -s reload`；
-   - 运行 `npm run tunnel` 启动自动重连的 SSH 反向隧道，并用 `curl https://<your-domain>/cmux/health` 验证连通性。
+4. （可选，需要 4G/5G 外网访问时）两种中继方式任选其一：
+   - **方式 A（推荐，纯 443 WSS，无需 SSH，支持多人共用）**：部署 `relay/` 到任意 VPS，Mac 启动 Bridge 时传入：
+     ```bash
+     CMUX_RELAY_URL=wss://<your-domain>/relay \
+     CMUX_RELAY_KEY=<invite-key> \
+     CMUX_RELAY_ROOM=<room-id> \
+     npm run start
+     ```
+     Bridge 启动后会直接打印 `Relay Client URL`，复制到 iPhone App 连接设置即可。
+   - **方式 B（单人 SSH 反向隧道）**：复制 `bridge/.env.example` 为 `bridge/.env.local`，填写 `CMUX_TUNNEL_HOST`，将 `deploy/nginx-cmux.conf.example` 加入 VPS Nginx 后运行 `npm run tunnel`。
 
 ---
 
@@ -113,6 +119,17 @@
 
 ---
 
+## 通用 WebSocket 中继服务（`relay/`，不依赖 cmux 也可直接使用）
+
+`relay/` 是一个**协议无关、无状态、支持多租户房间隔离**的透明 WebSocket 中继（同时支持 Text 与 Binary 帧）：
+- 任何 WebSocket 程序（不限于 `cmux`）只要连到同一 `room` + `token`（并携带管理员签发的 `key`），即可完成 `host ↔ clients` 双向穿透转发：
+  - 内网端：`wss://<your-domain>/relay?role=host&room=<roomId>&token=<secret>&key=<inviteKey>`
+  - 外网端：`wss://<your-domain>/relay?role=client&room=<roomId>&token=<secret>&key=<inviteKey>`
+- 内置安全护栏：邀请码鉴权（`RELAY_ACCESS_KEYS`）、房间 Token SHA-256 校验、单房间客户端数上限、单帧大小上限（默认 512KB）、空闲超时自动回收、零消息内容日志。
+- 部署模板见 `deploy/nginx-relay.conf.example`、`deploy/cmux-relay.service.example` 与 `relay/.env.example`。
+
+---
+
 ## WebSocket 协议速览
 
 连接地址：`ws://<host>:8787/ws?token=<TOKEN>` 或 `wss://<your-domain>/cmux/ws?token=<TOKEN>`（同样支持请求头 `Authorization: Bearer <TOKEN>`）。
@@ -140,11 +157,16 @@ cmux-mobile/
 │   ├── src/
 │   │   ├── types.ts             # 共享协议与 cmux 数据结构
 │   │   ├── cmux-client.ts       # cmux CLI 封装
-│   │   └── server.ts            # HTTP + WebSocket 服务与增量推屏
+│   │   └── server.ts            # HTTP + WebSocket 服务（支持直连 & Relay 客户端模式）
 │   ├── scripts/tunnel.sh        # 自动重连 SSH 反向隧道脚本
 │   └── .env.example             # 环境变量模板
+├── relay/                       # 协议无关的通用多租户 WebSocket 中继服务
+│   ├── src/server.ts            # 邀请码鉴权、房间隔离、Text/Binary 透明转发
+│   └── .env.example             # 中继环境变量与限流配置模板
 ├── deploy/
-│   └── nginx-cmux.conf.example  # VPS Nginx WSS 反代配置模板
+│   ├── nginx-relay.conf.example # 通用 Relay Nginx 反代模板
+│   ├── cmux-relay.service.example # systemd 服务模板
+│   └── nginx-cmux.conf.example  # 单人 SSH 隧道 Nginx 反代模板
 ├── ios/                         # 原生 SwiftUI iPhone 工程
 │   ├── project.yml              # XcodeGen 配置
 │   └── CmuxMobile/

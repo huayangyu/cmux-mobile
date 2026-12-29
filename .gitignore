@@ -11,9 +11,14 @@ ios/local.xcconfig
 bridge/node_modules/
 bridge/dist/
 bridge/*.log
+relay/node_modules/
+relay/dist/
+relay/*.log
 
 # Local secrets & personal relay config
 .env
 .env.local
 bridge/.env
 bridge/.env.local
+relay/.env
+relay/.env.local
