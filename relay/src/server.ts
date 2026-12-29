@@ -494,8 +494,16 @@ server.listen(PORT, HOST, () => {
 const shutdown = () => {
   clearInterval(heartbeatTimer);
   keyStore.close();
+  for (const meta of peers.values()) {
+    try {
+      meta.ws.terminate();
+    } catch {
+      // ignore
+    }
+  }
   wss.close();
   server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 1500).unref();
 };
 
 process.on("SIGINT", shutdown);
