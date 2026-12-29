@@ -526,6 +526,33 @@ export const ADMIN_DASHBOARD_HTML = `<!doctype html>
           <div id="emptyState" class="empty-state hidden">暂无符合条件的 Key，点击右上角「+ 创建新 Key」开始。</div>
         </div>
       </section>
+
+      <section id="frpsPanel" class="panel hidden" style="margin-top:20px;">
+        <div class="panel-toolbar">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <span style="font-weight:700;font-size:14.5px;">⚡ frp / Orca TCP 转发监控</span>
+            <span class="tag-chip mono" id="frpsBadge">0 / 0 在线</span>
+            <span class="tag-chip mono" id="frpsTrafficBadge">今日流量 0 B</span>
+          </div>
+          <span style="font-size:12px;color:var(--muted)" id="frpsSubNote">仅通过本机回环 127.0.0.1 采集，不暴露公网面板</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>隧道名称 / Client ID</th>
+                <th>状态</th>
+                <th>转发端口</th>
+                <th>当前连接数</th>
+                <th>今日流量（入 / 出 / 总）</th>
+                <th>最近上线</th>
+              </tr>
+            </thead>
+            <tbody id="frpsTbody"></tbody>
+          </table>
+          <div id="frpsEmpty" class="empty-state hidden">当前暂无 frp TCP 转发隧道。</div>
+        </div>
+      </section>
     </main>
   </div>
 
@@ -771,8 +798,55 @@ export const ADMIN_DASHBOARD_HTML = `<!doctype html>
       document.getElementById('lastSyncText').textContent = '已同步 ' + new Date().toLocaleTimeString();
 
       renderTable();
+      renderFrps(data.frps);
       if (!pollTimer) pollTimer = setInterval(() => { refresh(false).catch(() => {}); }, 5000);
       if (manual) showToast('数据已刷新');
+    }
+
+    function renderFrps(frps) {
+      const panel = document.getElementById('frpsPanel');
+      if (!frps || !frps.enabled) {
+        panel.classList.add('hidden');
+        return;
+      }
+      panel.classList.remove('hidden');
+      const totalToday = (frps.todayTrafficIn || 0) + (frps.todayTrafficOut || 0);
+      document.getElementById('frpsBadge').textContent =
+        frps.error ? ('采集异常: ' + frps.error) : (frps.onlineCount + ' / ' + frps.totalCount + ' 在线 · ' + frps.curConns + ' 连接');
+      document.getElementById('frpsTrafficBadge').textContent = '今日流量 ' + fmtBytes(totalToday);
+
+      const tbody = document.getElementById('frpsTbody');
+      const empty = document.getElementById('frpsEmpty');
+      const list = frps.proxies || [];
+      if (list.length === 0) {
+        tbody.innerHTML = '';
+        empty.classList.remove('hidden');
+        return;
+      }
+      empty.classList.add('hidden');
+      tbody.innerHTML = list.map(p => {
+        const isOnline = p.status === 'online';
+        const badge = isOnline
+          ? '<span class="status-badge status-online"><span class="dot-pulse"></span>在线</span>'
+          : '<span class="status-badge status-off">● 离线</span>';
+        const sum = (p.todayTrafficIn || 0) + (p.todayTrafficOut || 0);
+        return \`<tr>
+          <td>
+            <div class="key-cell">
+              <div class="key-name">\${esc(p.name)}</div>
+              <div class="mono" style="font-size:11px;color:var(--muted)">client: \${esc(p.clientID || '-')}</div>
+            </div>
+          </td>
+          <td>\${badge}</td>
+          <td class="mono" style="font-weight:600;color:#93c5fd">:\${p.remotePort ?? '-'}</td>
+          <td class="mono">\${p.curConns}</td>
+          <td>
+            <div class="traffic-main">\${fmtBytes(sum)}</div>
+            <div class="traffic-sub">↑\${fmtBytes(p.todayTrafficIn)} · ↓\${fmtBytes(p.todayTrafficOut)}</div>
+          </td>
+          <td class="mono" style="font-size:12px;color:var(--muted)">\${esc(p.lastStartTime || '-')}</td>
+        </tr>\`;
+      }).join('');
     }
 
     function setFilter(f) {

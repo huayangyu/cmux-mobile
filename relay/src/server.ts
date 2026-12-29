@@ -16,6 +16,9 @@ const ALLOW_OPEN = process.env.RELAY_ALLOW_OPEN === "1";
 const ADMIN_TOKEN = (process.env.RELAY_ADMIN_TOKEN || "").trim();
 const DATA_FILE =
   process.env.RELAY_DATA_FILE || path.join(process.cwd(), "data", "keys.json");
+const FRPS_API_URL = (process.env.FRPS_API_URL || "").trim().replace(/\/+$/, "");
+const FRPS_API_USER = (process.env.FRPS_API_USER || "").trim();
+const FRPS_API_PASS = (process.env.FRPS_API_PASS || "").trim();
 
 const seedKeys = (process.env.RELAY_ACCESS_KEYS || "")
   .split(",")
@@ -167,6 +170,108 @@ function toKeyView(rec: AccessKeyRecord): AccessKeyView {
   };
 }
 
+interface FrpsProxyView {
+  name: string;
+  remotePort: number | null;
+  status: string;
+  curConns: number;
+  todayTrafficIn: number;
+  todayTrafficOut: number;
+  lastStartTime: string;
+  lastCloseTime: string;
+  clientID: string;
+}
+
+interface FrpsOverview {
+  enabled: boolean;
+  error?: string;
+  onlineCount: number;
+  totalCount: number;
+  curConns: number;
+  todayTrafficIn: number;
+  todayTrafficOut: number;
+  proxies: FrpsProxyView[];
+}
+
+async function fetchFrpsOverview(): Promise<FrpsOverview> {
+  if (!FRPS_API_URL) {
+    return {
+      enabled: false,
+      onlineCount: 0,
+      totalCount: 0,
+      curConns: 0,
+      todayTrafficIn: 0,
+      todayTrafficOut: 0,
+      proxies: [],
+    };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2500);
+  try {
+    const headers: Record<string, string> = {};
+    if (FRPS_API_USER || FRPS_API_PASS) {
+      headers.Authorization =
+        "Basic " + Buffer.from(`${FRPS_API_USER}:${FRPS_API_PASS}`).toString("base64");
+    }
+    const res = await fetch(`${FRPS_API_URL}/api/proxy/tcp`, {
+      headers,
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const data = (await res.json()) as {
+      proxies?: Array<{
+        name?: string;
+        conf?: { remotePort?: number };
+        status?: string;
+        curConns?: number;
+        todayTrafficIn?: number;
+        todayTrafficOut?: number;
+        lastStartTime?: string;
+        lastCloseTime?: string;
+        clientID?: string;
+      }>;
+    };
+    const proxies: FrpsProxyView[] = (data.proxies ?? [])
+      .map((p) => ({
+        name: p.name || "unknown",
+        remotePort: typeof p.conf?.remotePort === "number" ? p.conf.remotePort : null,
+        status: p.status || "offline",
+        curConns: p.curConns ?? 0,
+        todayTrafficIn: p.todayTrafficIn ?? 0,
+        todayTrafficOut: p.todayTrafficOut ?? 0,
+        lastStartTime: p.lastStartTime || "",
+        lastCloseTime: p.lastCloseTime || "",
+        clientID: p.clientID || "",
+      }))
+      .sort((a, b) => (a.remotePort ?? 99999) - (b.remotePort ?? 99999));
+
+    return {
+      enabled: true,
+      onlineCount: proxies.filter((p) => p.status === "online").length,
+      totalCount: proxies.length,
+      curConns: proxies.reduce((acc, p) => acc + p.curConns, 0),
+      todayTrafficIn: proxies.reduce((acc, p) => acc + p.todayTrafficIn, 0),
+      todayTrafficOut: proxies.reduce((acc, p) => acc + p.todayTrafficOut, 0),
+      proxies,
+    };
+  } catch (err) {
+    return {
+      enabled: true,
+      error: err instanceof Error ? err.message : String(err),
+      onlineCount: 0,
+      totalCount: 0,
+      curConns: 0,
+      todayTrafficIn: 0,
+      todayTrafficOut: 0,
+      proxies: [],
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
   const pathname = url.pathname;
@@ -212,6 +317,7 @@ const server = http.createServer(async (req, res) => {
       if (apiPath === "/admin/api/overview" && req.method === "GET") {
         const keyViews = keyStore.listAll().map(toKeyView);
         const totalBytes = keyViews.reduce((acc, k) => acc + k.totalBytes, 0);
+        const frps = await fetchFrpsOverview();
         sendJsonRes(res, 200, {
           ok: true,
           summary: {
@@ -222,6 +328,7 @@ const server = http.createServer(async (req, res) => {
             totalBytes,
           },
           keys: keyViews,
+          frps,
         });
         return;
       }
